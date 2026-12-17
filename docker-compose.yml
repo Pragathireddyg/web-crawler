@@ -1,9 +1,14 @@
 name: web-crawler
 
-# Host ports can be changed if something on your machine already uses them, e.g.:
-#   WEB_PORT=3001 POSTGRES_PORT=5433 docker compose up --build
-# Credentials below (crawler / crawler) are throwaway values for local use only. Infrastructure ports are bound
-# to 127.0.0.1 so they are not reachable from other machines on your network.
+# PostgreSQL and RabbitMQ (AMQP) are NOT published to the host: the services reach them over the compose network,
+# so a database or broker already running on your machine can't clash with this stack. To expose them (e.g. to run
+# the .NET services with `dotnet run`), add the dev override: docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+#
+# The published host ports can be changed if something already uses them:
+#   macOS/Linux:  WEB_PORT=3001 docker compose up --build
+#   PowerShell:   $env:WEB_PORT=3001; docker compose up --build
+# Variables: WEB_PORT (3000), API_PORT (5080), WORKER_PORT (5081), RABBITMQ_UI_PORT (15672).
+# Credentials below (crawler / crawler) are throwaway values for local use only; ports are bound to 127.0.0.1.
 
 x-dotnet-env: &dotnet-env
   ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=crawler;Username=crawler;Password=crawler
@@ -19,8 +24,6 @@ services:
       POSTGRES_DB: crawler
       POSTGRES_USER: crawler
       POSTGRES_PASSWORD: crawler
-    ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -36,7 +39,6 @@ services:
       RABBITMQ_DEFAULT_USER: crawler
       RABBITMQ_DEFAULT_PASS: crawler
     ports:
-      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
       - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672"   # management UI: http://localhost:15672 (crawler / crawler)
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]

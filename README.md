@@ -33,10 +33,19 @@ docker compose up --build
 
 Then open http://localhost:3000. The app runs on your own machine only; there is no hosted URL.
 
-**Port already in use?** The stack publishes ports 3000, 5080, 5081, 5432, 5672 and 15672 on `127.0.0.1`. If one is
-taken (a local PostgreSQL on 5432 is the usual suspect), override it, for example
-`WEB_PORT=3001 POSTGRES_PORT=5433 docker compose up --build`. Variables: `WEB_PORT`, `API_PORT`, `WORKER_PORT`,
-`POSTGRES_PORT`, `RABBITMQ_PORT`, `RABBITMQ_UI_PORT`. No other environment variables or `.env` file are required.
+**Ports.** PostgreSQL and RabbitMQ are reached over the compose network and are **not** published to your machine, so a
+database or broker you already run locally can't clash with this stack. Only these host ports are used (all on `127.0.0.1`):
+3000 (UI), 5080 (API), 5081 (worker health) and 15672 (RabbitMQ management UI). If one is taken, override it:
+
+```bash
+WEB_PORT=3001 docker compose up --build                 # macOS / Linux
+```
+
+```powershell
+$env:WEB_PORT=3001; docker compose up --build           # Windows PowerShell
+```
+
+Variables: `WEB_PORT`, `API_PORT`, `WORKER_PORT`, `RABBITMQ_UI_PORT`. No other environment variables or `.env` file are required.
 
 **Credentials:** `crawler` / `crawler` for PostgreSQL and RabbitMQ are throwaway values for local use only; the ports are
 bound to localhost. Every service has `restart: unless-stopped`.
@@ -50,7 +59,7 @@ To stop and remove everything, including the database volume: `docker compose do
 | API health | http://localhost:5080/health (`/health/live` for liveness) |
 | Worker health | http://localhost:5081/health |
 | RabbitMQ management | http://localhost:15672 (crawler / crawler) |
-| PostgreSQL | localhost:5432 (crawler / crawler, db `crawler`) |
+| PostgreSQL | not published by default (crawler / crawler, db `crawler`); `docker compose exec postgres psql -U crawler crawler` |
 
 The schema is created automatically at start-up (idempotent script, guarded by a Postgres advisory lock).
 
@@ -121,7 +130,7 @@ Open **http://localhost:5173** and use **Use sample site** for an offline demo. 
 ### Local development with Docker for the infrastructure only
 
 ```bash
-docker compose up -d postgres rabbitmq                       # infrastructure only
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres rabbitmq   # publishes 5432 / 5672 on localhost
 dotnet run --project src/Crawler.Api                         # http://localhost:5080
 dotnet run --project src/Crawler.Worker                      # http://localhost:5081
 cd web && npm install && npm run dev                         # http://localhost:5173 (proxies /api to :5080)

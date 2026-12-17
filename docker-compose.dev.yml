@@ -1,0 +1,11 @@
+# Opt-in: publishes PostgreSQL and RabbitMQ (AMQP) on localhost so the API and worker can run outside Docker.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres rabbitmq
+# Change the host ports with POSTGRES_PORT / RABBITMQ_PORT if 5432 / 5672 are taken (then point
+# ConnectionStrings__Postgres / RabbitMq__Port at them).
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+  rabbitmq:
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"

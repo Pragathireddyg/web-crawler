@@ -42,3 +42,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose build
+      - name: Verify the default-depth crawl through nginx and RabbitMQ
+        run: |
+          docker compose up --no-build --wait --wait-timeout 150
+          python3 scripts/smoke.py
+          test "$(docker compose exec -T postgres psql -U crawler -Atc "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()")" = 0
+      - if: failure()
+        run: docker compose logs --tail 80
+      - if: always()
+        run: docker compose down

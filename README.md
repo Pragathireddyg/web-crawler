@@ -1,8 +1,10 @@
 # Web Crawler — job-based, event-driven (.NET 8 · RabbitMQ · PostgreSQL · React)
 
-A user submits a URL, the **Crawl API** creates a job and publishes a task to **RabbitMQ**, one or more
-**Crawl Workers** fetch pages, extract links, compute the **Domain Link Ratio** and fan out new page tasks,
-everything is persisted in **PostgreSQL**, and a **React** UI shows progress, a tree of discovered pages and the job history.
+Submit a URL to explore its internal links, inspect each page’s domain link ratio and revisit earlier crawls.
+The .NET API records jobs in PostgreSQL. RabbitMQ delivers page tasks to workers that fetch pages in parallel at each depth.
+The React app shows live progress and a tree of results.
+
+[Run locally](#run-it) · [Tests](#tests) · [API](#api) · [Crawling rules](#crawling-rules)
 
 ```
  ┌──────────┐  POST /api/jobs   ┌───────────────┐  crawl-page.v1   ┌──────────────┐
@@ -70,12 +72,14 @@ RabbitMQ, the worker, the parser and PostgreSQL. Expected result at depth 2: **8
 link → Failed with 404, 1 image → Skipped), root ratio **0.80** (4 of 5 unique links internal), `/about.html` 0.50,
 `/products/` 1.00, `/team.html` 0 (no http links). Depth 0 crawls just the start page.
 
+![Completed depth-2 sample crawl with six HTML pages, a missing page and a skipped image](docs/sample-crawl.png)
+
 ### Run without Docker
 
 Docker is the easiest route, but everything also runs natively. You need:
 
 * **.NET 8 SDK** – https://dotnet.microsoft.com/download/dotnet/8.0
-* **Node.js 20 or newer** (with npm)
+* **Node.js 20.19+ or 22.13+ LTS** (with npm)
 * **PostgreSQL 14+** running on `localhost:5432`
 * **RabbitMQ 3.x** running on `localhost:5672`
 
@@ -139,12 +143,16 @@ cd web && npm install && npm run dev                         # http://localhost:
 ### Tests
 
 ```bash
-dotnet test tests/Crawler.UnitTests          # 112 fast unit tests, no dependencies
+dotnet test tests/Crawler.UnitTests          # unit tests, no external services
 dotnet test tests/Crawler.IntegrationTests   # needs Docker: spins up PostgreSQL with Testcontainers
-cd web && npm run lint && npm run build
+cd web && npm ci && npm run lint && npm run build
 ```
 
-CI (`.github/workflows/ci.yml`) runs backend build + unit + integration tests, frontend lint + build, and `docker compose build`.
+[CI](.github/workflows/ci.yml) builds and tests the backend, lints and builds the frontend, then starts the full
+Compose stack. The smoke test submits the bundled site through nginx, omits the depth to exercise the default,
+and verifies the job, tree, links and ratio. CI also checks PostgreSQL for deadlocks.
+Run `python3 scripts/smoke.py` from the repository root with Compose running to repeat the crawl. If using a
+custom web port, set `WEB_PORT` for this command too.
 
 ### Try the failure paths
 
@@ -153,8 +161,8 @@ CI (`.github/workflows/ci.yml`) runs backend build + unit + integration tests, f
 * **Broker down → outbox:** `docker compose stop rabbitmq`, start a crawl: the API still answers `202` and the job stays
   Pending. `docker compose start rabbitmq`: within a few seconds the outbox relay publishes it and the job completes.
 * **SSRF guard:** crawl `http://postgres:5432/` or `http://169.254.169.254/` – the job fails with `Blocked: …`.
-* **Transient failure → retry:** `docker compose stop postgres`, start a crawl or publish a task, wait ~10 s,
-  `docker compose start postgres`. The worker logs `Transient failure on attempt 1/5; scheduling retry` and then completes the page.
+* **Transient failure → retry.** Interrupt PostgreSQL while a worker is processing an existing job and restart it
+  before the retry limit. Inspect the worker logs for the attempt number. A new job requires PostgreSQL at submission.
 
 ---
 
@@ -194,9 +202,9 @@ tests/
 
 ### Key choices
 
-* **One message type, one task per page (fan-out).** The worker that crawls a page claims its children in the DB and publishes
-  a task for each. Pages of a job are therefore crawled in parallel by any number of workers
-  (`docker compose up --scale worker=3` after removing the worker's host port), instead of one worker owning a whole job.
+* **Parallel work at each depth.** A worker claims links as it saves a page. The last worker to finish a depth
+  publishes the next depth as individual page tasks. This lets siblings run concurrently and keeps a fast, longer
+  path from claiming a URL before a shorter path. A slow sibling can delay the next level, so each fetch has a deadline.
 * **The database is the source of truth; the broker only carries work.** Every task points at a pre-claimed `crawl_pages` row,
   which makes idempotency, progress and completion detection simple SQL.
 * **Persistence lives with the worker** (it writes pages and edges directly) – no extra "results" message hop and no
@@ -216,7 +224,7 @@ tests/
 | `crawl_edges` | every outgoing link of every crawled page (parent → child URL, internal flag) | **PK `(from_page_id, to_url)`**; `(job_id)` |
 
 Performance notes: progress is a single `count(*) FILTER (…)` over the `(job_id, status)` index; child pages are claimed with
-one set-based `INSERT … SELECT FROM unnest(@urls) … ON CONFLICT DO NOTHING RETURNING`, edges with one `unnest` insert;
+one set-based `INSERT … SELECT FROM unnest(@urls) … ON CONFLICT DO NOTHING`, edges with one `unnest` insert;
 the tree is built in memory from one indexed query (bounded by max pages). URLs are capped at 2048 characters so they fit in a B-tree index.
 
 ---
@@ -264,20 +272,20 @@ Child-page tasks published by the worker use a different recovery path (rule 3 b
 
 ### Idempotency strategy (at-least-once delivery)
 
-1. **Page state transition as a guard.** Completing a page is `UPDATE crawl_pages SET … WHERE id = @pageId AND status = Queued`
-   inside a transaction. A duplicate delivery (sequential or concurrent) finds the row no longer `Queued`, rolls back and
-   writes nothing. Fetching is skipped too, because the status is checked before fetching.
-2. **Natural unique keys + `ON CONFLICT DO NOTHING`.** `UNIQUE (job_id, url)` on pages and `PK (from_page_id, to_url)` on edges
-   make every insert safe to repeat; the same URL discovered by two pages at once is claimed exactly once.
-3. **Crash between commit and publish.** Children are claimed in the same transaction that completes the parent, then published.
-   If the worker dies after the commit but before publishing, the parent's message is redelivered (it was never acked);
-   the handler sees the parent already done and **re-publishes its still-Queued children**. Extra copies are harmless (rule 1).
-4. **Max pages** is enforced while holding a `FOR UPDATE` lock on the job row, so concurrent workers can't overshoot the limit.
-5. **Job completion** is `UPDATE crawl_jobs SET status = Completed WHERE status = Running AND NOT EXISTS (queued pages)`, run after
-   each page commits, so whichever worker finishes the last page completes the job exactly once.
+1. **Page state.** The worker checks status before fetching, then conditionally updates a queued page inside a
+   transaction. A redelivery after commit skips the fetch. Concurrent copies may fetch twice, but only one can save results.
+2. **Unique keys.** The database enforces one row per `(job_id, url)` and one edge per `(from_page_id, to_url)`.
+3. **Recovery after commit.** The last sibling to finish stamps the next level with its page ID in `released_by`.
+   This is separate from the tree parent. If the worker crashes before confirming publication, redelivery
+   republishes the unfinished tasks in that batch, including URLs discovered by other siblings.
+4. **Concurrent writes.** A load test exposed deadlocks when workers inserted edges before locking the same job.
+   The worker now takes a `FOR NO KEY UPDATE` lock on the job before saving results. This serializes page-budget
+   checks and the decision to release the next level. The lock is compatible with foreign-key checks.
+   Fetching and parsing happen outside the transaction.
+5. **Completion.** After commit the worker finishes a running job only when no queued pages remain.
 
-Tests prove this against real PostgreSQL: every message delivered twice, and the same message processed by 4 tasks in
-parallel, both produce exactly the same rows as a single delivery.
+The PostgreSQL integration tests cover duplicate deliveries, a shorter path found late, interrupted publication,
+a dead-lettered sibling and eight parallel parents competing for a 37-page budget.
 
 ### Retry policy — what is transient
 
@@ -285,7 +293,7 @@ There are two layers on purpose:
 
 | Layer | Handles | Policy |
 |---|---|---|
-| **HTTP** (`Microsoft.Extensions.Http.Resilience`) | fetching a page: 5xx, 408, 429, network errors, timeouts | 10 s per attempt, 2 retries with exponential back-off + jitter, 30 s total, circuit breaker **per host**. If it still fails, the page is stored as **Failed** with the reason – one broken link never fails or blocks the job (only a failing *start URL* fails the job). |
+| **HTTP** (`Microsoft.Extensions.Http.Resilience`) | fetching a page: 5xx, 408, 429, network errors, timeouts | 10 s per attempt, 2 retries with exponential back-off + jitter, 30 s total including redirects and streaming the response body, circuit breaker **per host**. If it still fails, the page is stored as **Failed** with the reason – one broken link never fails or blocks the job (only a failing *start URL* fails the job). |
 | **Message** (consumer) | infrastructure failures while handling a task: `NpgsqlException` (connection-level or `IsTransient`), `TimeoutException`, socket/IO errors, RabbitMQ connection errors | copy to the retry queue with `x-attempt + 1` (5 s delay), up to **5 attempts**, then DLQ. |
 
 Non-transient = bugs or bad data (e.g. `InvalidOperationException`, constraint/SQL errors with a Postgres error code, malformed
@@ -318,7 +326,7 @@ a manual operation today (RabbitMQ shovel / management UI "move messages" back t
   → empty path becomes `/`. Path case, trailing slashes and query order are kept. Fragment-only links (`#top`) are ignored.
   URLs over 2,048 characters are ignored. Within one job each normalised URL is processed at most once.
 * **Domain Link Ratio** = internal links / total outgoing links of the page, over **unique** normalised http(s) links;
-  0 when a page has no links. "Starting domain" = host of the start URL; `www.` is treated as the same host (assumption, see below).
+  0 when a page has no links. Internal links must match the normalized starting host exactly, ignoring case.
 * **Limits:** max 200 pages per job (configurable `Crawl:MaxPagesPerJob`; `pageLimitReached` is reported), max 5 redirects,
   max 5,000 distinct links kept per page, timeouts and retries as above.
 
@@ -347,11 +355,11 @@ a manual operation today (RabbitMQ shovel / management UI "move messages" back t
 
 ## Assumptions
 
-* `example.com` and `www.example.com` count as the same starting domain (sites commonly redirect between them; other sub-domains are external).
+* `example.com` and `www.example.com` are different hosts. Use the final host in the start URL for sites that redirect between them.
 * A page's outgoing links are counted once per unique normalised URL (a nav link repeated in the footer counts once). Self-links count.
 * Only same-domain links are crawled; external pages are never fetched.
 * The tree shows each page once, under the page that discovered it first; the full link graph is in `crawl_edges` (and the "show links" button).
-* Redirects are followed; links on the redirected page are resolved against the final URL.
+* Redirects must stay on the same host. HTTPS to HTTP downgrades are blocked. Relative links use the final URL.
 * A job whose start URL can't be fetched is **Failed**; failures of other pages are recorded per page and the job still **Completes**.
 
 ## Known limitations
@@ -362,7 +370,7 @@ a manual operation today (RabbitMQ shovel / management UI "move messages" back t
   purpose and Docker's restart policy brings it back.
 * No `robots.txt`, crawl-delay or per-host politeness/rate limiting. Use it only on sites you're allowed to crawl.
 * The outbox covers job creation only; child tasks rely on redelivery-based recovery (see idempotency rule 3).
-* Cancel is cooperative: pages already being fetched finish; the rest are skipped. Their rows stay `Queued` (reported as such).
+* Cancellation is cooperative. In-flight HTTP calls can finish, but pages still queued when cancellation commits remain queued in the result.
 * Progress uses polling (1.5 s); no SSE/SignalR.
 * History uses offset pagination (fine for thousands of jobs; keyset pagination on `(created_at, id)` is the next step and the index already supports it).
 * No authentication / multi-tenancy, no data retention policy.
@@ -391,7 +399,7 @@ DLQ re-drive tooling, frontend tests. Each is valuable but was lower priority th
 * OpenTelemetry traces across API → broker → worker (trace context in message headers) + metrics (pages/s, queue depth, failures).
 * Per-host politeness (rate limit, robots.txt).
 * SSE for live progress; keyset pagination; virtualised tree for large jobs.
-* Frontend tests (Vitest + React Testing Library) and an end-to-end compose smoke test in CI.
+* Frontend component tests with Vitest and React Testing Library.
 
 ---
 
@@ -404,5 +412,5 @@ DLQ re-drive tooling, frontend tests. Each is valuable but was lower priority th
   claims and publishes child tasks; detects job completion.
 * **PostgreSQL** schema with natural unique keys and targeted indexes; **RabbitMQ** topology declared by the services on start-up.
 * **React UI**: Start Crawl (with "Use sample site") → Job Details (status, timestamps, live progress bar, cancel, collapsible tree with ratios and per-page link lists) → History (paginated, click-through), with loading and error states.
-* **Quality:** 112 unit tests + 10 integration tests (fixtures, bundled sample site, outbox relay – all on real Postgres), JSON structured logs, health checks, Dockerfiles,
+* **Quality:** 121 unit tests + 14 integration tests (fixtures, bundled sample site, outbox relay – all on real Postgres), JSON structured logs, health checks, Dockerfiles,
   docker-compose, GitHub Actions CI.

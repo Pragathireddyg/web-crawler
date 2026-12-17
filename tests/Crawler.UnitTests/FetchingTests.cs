@@ -94,6 +94,77 @@ public class HttpPageFetcherTests
         Assert.Equal(404, result.StatusCode);
     }
 
+    [Fact]
+    public async Task Body_stall_is_bounded_even_when_headers_arrive_immediately()
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StalledBody()) };
+        response.Content.Headers.ContentType = new("text/html");
+        using var http = new HttpClient(new StubHandler(response));
+        var fetcher = new HttpPageFetcher(http, Options.Create(new FetcherOptions { TotalTimeoutSeconds = 1 }),
+            NullLogger<HttpPageFetcher>.Instance);
+        using var outer = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+
+        var result = await fetcher.FetchAsync(new Uri("https://example.com/"), outer.Token);
+
+        Assert.False(result.Success);
+        Assert.Equal("Request timed out", result.Error);
+    }
+
+    [Fact]
+    public async Task Skips_an_unknown_content_type()
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2]) };
+        var result = await Fetcher(response).FetchAsync(new Uri("https://example.com/"), default);
+        Assert.True(result is { Success: true, IsHtml: false });
+    }
+
+    [Theory]
+    [InlineData("https://www.example.com/")]
+    [InlineData("https://other.test/")]
+    [InlineData("http://example.com/")]
+    public async Task Rejects_redirects_that_leave_the_host_or_downgrade_https(string target)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.Redirect);
+        response.Headers.Location = new Uri(target);
+        var result = await Fetcher(response).FetchAsync(new Uri("https://example.com/"), default);
+        Assert.False(result.Success);
+        Assert.Contains("redirect", result.Error);
+    }
+
+    [Fact]
+    public async Task Follows_a_relative_redirect_on_the_starting_host()
+    {
+        using var http = new HttpClient(new RedirectHandler());
+        var fetcher = new HttpPageFetcher(http, Options.Create(new FetcherOptions()), NullLogger<HttpPageFetcher>.Instance);
+        var result = await fetcher.FetchAsync(new Uri("https://example.com/path/"), default);
+        Assert.True(result.Success);
+        Assert.Equal("https://example.com/path/final", result.FinalUri!.AbsoluteUri);
+    }
+
+    private sealed class RedirectHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.RequestUri!.AbsolutePath == "/path/final")
+            {
+                return Task.FromResult(Html("<title>Final</title>"));
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.MovedPermanently);
+            response.Headers.Location = new Uri("final", UriKind.Relative);
+            return Task.FromResult(response);
+        }
+    }
+
+    private sealed class StalledBody : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+    }
+
     private sealed class StubHandler(HttpResponseMessage response) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)

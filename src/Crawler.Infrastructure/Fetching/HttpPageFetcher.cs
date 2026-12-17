@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text;
 using Crawler.Application.Abstractions;
+using Crawler.Domain;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Polly.CircuitBreaker;
@@ -24,49 +25,73 @@ public sealed class HttpPageFetcher(HttpClient http, IOptions<FetcherOptions> op
 
     public async Task<FetchResult> FetchAsync(Uri url, CancellationToken ct)
     {
+        // ResponseHeadersRead finishes before the body arrives. Bound both phases, including retries.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(options.Value.TotalTimeoutSeconds));
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Accept.ParseAdd("text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
-
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            var status = (int)response.StatusCode;
-            var finalUri = response.RequestMessage?.RequestUri ?? url;
-            var mediaType = response.Content.Headers.ContentType?.MediaType;
-
-            if (!response.IsSuccessStatusCode)
+            var current = url;
+            for (var hop = 0; ; hop++)
             {
-                return FetchResult.Failure($"HTTP {status} {response.ReasonPhrase}", status);
-            }
+                using var request = new HttpRequestMessage(HttpMethod.Get, current);
+                request.Headers.Accept.ParseAdd("text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
 
-            if (mediaType is not null && !HtmlMediaTypes.Contains(mediaType, StringComparer.OrdinalIgnoreCase))
-            {
-                return FetchResult.Skipped("Not an HTML page", status, finalUri, mediaType);
-            }
+                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+                var status = (int)response.StatusCode;
+                if (status is 301 or 302 or 303 or 307 or 308)
+                {
+                    if (hop >= options.Value.MaxRedirects)
+                    {
+                        return FetchResult.Failure("Too many redirects", status);
+                    }
 
-            var limit = options.Value.MaxResponseBytes;
-            if (response.Content.Headers.ContentLength > limit)
-            {
-                return FetchResult.Skipped($"Page is larger than {limit / 1024 / 1024} MB", status, finalUri, mediaType);
-            }
+                    if (!UrlNormalizer.TryNormalize(response.Headers.Location?.OriginalString, current, out var next)
+                        || !DomainMatcher.IsSameDomain(next, url.IdnHost)
+                        || (current.Scheme == Uri.UriSchemeHttps && next.Scheme != Uri.UriSchemeHttps))
+                    {
+                        return FetchResult.Failure("Invalid, insecure or off-host redirect", status);
+                    }
 
-            var html = await ReadBodyAsync(response.Content, limit, ct);
-            if (html is null)
-            {
-                // Rejected rather than truncated: a partial page would report a misleading ratio.
-                return FetchResult.Skipped($"Page is larger than {limit / 1024 / 1024} MB", status, finalUri, mediaType);
-            }
+                    current = next;
+                    continue;
+                }
 
-            return new FetchResult(true, true, status, finalUri, mediaType ?? "text/html", html, null);
+                var mediaType = response.Content.Headers.ContentType?.MediaType;
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    return FetchResult.Failure($"HTTP {status} {response.ReasonPhrase}", status);
+                }
+
+                if (mediaType is null || !HtmlMediaTypes.Contains(mediaType, StringComparer.OrdinalIgnoreCase))
+                {
+                    return FetchResult.Skipped("Not an HTML page", status, current, mediaType);
+                }
+
+                var limit = options.Value.MaxResponseBytes;
+                if (response.Content.Headers.ContentLength > limit)
+                {
+                    return FetchResult.Skipped($"Page is larger than {limit / 1024 / 1024} MB", status, current, mediaType);
+                }
+
+                var html = await ReadBodyAsync(response.Content, limit, deadline.Token);
+                if (html is null)
+                {
+                    // Rejected rather than truncated: a partial page would report a misleading ratio.
+                    return FetchResult.Skipped($"Page is larger than {limit / 1024 / 1024} MB", status, current, mediaType);
+                }
+
+                return new FetchResult(true, true, status, current, mediaType, html, null);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TimeoutRejectedException or TaskCanceledException or BrokenCircuitException)
+        catch (Exception ex) when (ex is HttpRequestException or IOException or TimeoutRejectedException or OperationCanceledException or BrokenCircuitException)
         {
             logger.LogInformation("Fetching {Url} failed after retries: {Error}", url, ex.Message);
-            var message = ex is TimeoutRejectedException or TaskCanceledException ? "Request timed out" : ex.Message;
+            var message = ex is TimeoutRejectedException or OperationCanceledException ? "Request timed out" : ex.Message;
             return FetchResult.Failure(message);
         }
     }

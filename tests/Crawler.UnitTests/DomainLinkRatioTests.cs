@@ -42,8 +42,10 @@ public class DomainLinkRatioTests
 
     [Theory]
     [InlineData("https://example.com/x", "example.com", true)]
-    [InlineData("https://www.example.com/x", "example.com", true)]
-    [InlineData("https://example.com/x", "www.example.com", true)]
+    [InlineData("https://www.example.com/x", "example.com", false)]
+    [InlineData("https://example.com/x", "www.example.com", false)]
+    [InlineData("https://www.example.com/x", "WWW.example.com", true)]
+    [InlineData("https://bücher.example/", "xn--bcher-kva.example", true)]
     [InlineData("http://EXAMPLE.com/x", "example.com", true)]
     [InlineData("https://blog.example.com/x", "example.com", false)]
     [InlineData("https://example.org/x", "example.com", false)]

@@ -22,7 +22,7 @@ public sealed class JobService(
 
         using var scope = logger.BeginScope(new Dictionary<string, object> { ["JobId"] = jobId, ["CorrelationId"] = correlationId });
 
-        var job = new NewJob(jobId, rootUrl.AbsoluteUri, rootUrl.Host, depth, _options.MaxPagesPerJob, clock.GetUtcNow(), correlationId);
+        var job = new NewJob(jobId, rootUrl.AbsoluteUri, rootUrl.IdnHost, depth, _options.MaxPagesPerJob, clock.GetUtcNow(), correlationId);
         var rootPageId = await repository.CreateJobAsync(job, ct);
         logger.LogInformation("Crawl job created for {Url} with max depth {MaxDepth}", rootUrl, depth);
 

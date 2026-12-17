@@ -66,6 +66,97 @@ public sealed class CrawlPipelineTests(PostgresFixture db) : IClassFixture<Postg
     }
 
     [Fact]
+    public async Task Slow_shorter_path_wins_and_a_redelivery_recovers_the_entire_level()
+    {
+        _site.Pages["/"] = "<a href='/fast'>fast</a><a href='/slow'>slow</a>";
+        _site.Pages["/fast"] = "<a href='/mid'>mid</a>";
+        _site.Pages["/mid"] = _site.Pages["/slow"] = "<a href='/shared'>shared</a>";
+        _site.Pages["/shared"] = "<a href='/last'>last</a>";
+        _site.Pages["/last"] = "<p>Done</p>";
+        var jobId = await CreateJobAsync(maxDepth: 3);
+        await Handler().HandleAsync(_queue.Dequeue()!, default);
+        var siblings = new[] { _queue.Dequeue()!, _queue.Dequeue()! }.ToDictionary(m => new Uri(m.Url).AbsolutePath);
+
+        // Complete the longer branch first. It cannot advance until the slow sibling finishes.
+        await Handler().HandleAsync(siblings["/fast"], default);
+        Assert.Null(_queue.Dequeue());
+        await Handler().HandleAsync(siblings["/slow"], default);
+
+        // Simulate losing both publications after the SQL commit. Only the last sibling is redelivered.
+        Assert.NotNull(_queue.Dequeue());
+        Assert.NotNull(_queue.Dequeue());
+        Assert.Null(_queue.Dequeue());
+        await Handler().HandleAsync(siblings["/slow"], default);
+        await DrainAsync();
+
+        var pages = (await Repository().GetPagesAsync(jobId, default)).ToDictionary(p => new Uri(p.Url).AbsolutePath);
+        Assert.Equal(6, pages.Count);
+        Assert.Equal(2, pages["/shared"].Depth);
+        Assert.Equal(pages["/slow"].PageId, pages["/shared"].ParentPageId);
+        Assert.Equal(3, pages["/last"].Depth);
+        Assert.All(_site.Requests.Values, count => Assert.Equal(1, count));
+        Assert.Equal(JobStatus.Completed, (await Repository().GetSummaryAsync(jobId, default))!.Status);
+    }
+
+    [Theory]
+    [InlineData(200, 73, false)]
+    [InlineData(37, 37, true)]
+    public async Task Parallel_siblings_release_one_batch_and_respect_the_page_budget(int cap, int expected, bool limited)
+    {
+        static string Links(string prefix) =>
+            string.Concat(Enumerable.Range(1, 8).Select(i => $"<a href='{prefix}/{i}'>child</a>"));
+
+        _site.Pages["/"] = Links("");
+        for (int i = 1; i <= 8; i++)
+        {
+            _site.Pages[$"/{i}"] = Links($"/{i}");
+            for (int j = 1; j <= 8; j++)
+            {
+                _site.Pages[$"/{i}/{j}"] = "<a href='/'>home</a>";
+            }
+        }
+
+        var jobId = await CreateJobAsync(maxDepth: 2, maxPages: cap);
+        await Handler().HandleAsync(_queue.Dequeue()!, default);
+        var siblings = Enumerable.Range(1, 8).Select(_ => _queue.Dequeue()!).ToList();
+        await Task.WhenAll(siblings.Select(m => Handler().HandleAsync(m, default)));
+
+        var batch = new List<CrawlPageMessage>();
+        while (_queue.Dequeue() is { } m)
+        {
+            batch.Add(m);
+        }
+        Assert.Equal(expected - 9, batch.Count);
+        Assert.Equal(batch.Count, batch.Select(m => m.PageId).Distinct().Count());
+        await Task.WhenAll(batch.Select(m => Handler().HandleAsync(m, default)));
+
+        var result = (await Repository().GetSummaryAsync(jobId, default))!;
+        Assert.Equal(JobStatus.Completed, result.Status);
+        Assert.Equal(limited, result.PageLimitReached);
+        Assert.Equal(expected, result.Progress.Completed);
+        Assert.All(_site.Requests.Values, count => Assert.Equal(1, count));
+    }
+
+    [Fact]
+    public async Task Last_sibling_dead_letter_still_releases_the_next_depth()
+    {
+        _site.Pages["/"] = "<a href='/ok'>ok</a><a href='/lost'>lost</a>";
+        _site.Pages["/ok"] = "<a href='/leaf'>leaf</a>";
+        _site.Pages["/leaf"] = "<p>Done</p>";
+        var jobId = await CreateJobAsync(maxDepth: 2);
+        await Handler().HandleAsync(_queue.Dequeue()!, default);
+        var siblings = new[] { _queue.Dequeue()!, _queue.Dequeue()! }.ToDictionary(m => new Uri(m.Url).AbsolutePath);
+        await Handler().HandleAsync(siblings["/ok"], default);
+        await Handler().HandleDeadLetteredAsync(siblings["/lost"], "test failure", default);
+        await DrainAsync();
+
+        var result = (await Repository().GetSummaryAsync(jobId, default))!;
+        Assert.Equal(JobStatus.Completed, result.Status);
+        Assert.Equal(1, result.Progress.Failed);
+        Assert.Equal(1, _site.Requests["/leaf"]);
+    }
+
+    [Fact]
     public async Task Redelivered_tasks_do_not_create_duplicate_pages_or_edges()
     {
         var jobId = await CreateJobAsync(maxDepth: 2);

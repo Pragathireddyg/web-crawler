@@ -40,7 +40,14 @@ public sealed class PostgresCrawlStore(NpgsqlDataSource dataSource) : ICrawlStor
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var tx = await connection.BeginTransactionAsync(ct);
 
-        if (!await TryFinalizePageAsync(connection, tx, outcome, ct))
+        // Only serialize the short commit phase, never an HTTP fetch. NO KEY UPDATE is
+        // compatible with the KEY SHARE locks taken by the edge and page foreign keys.
+        var job = await connection.QuerySingleOrDefaultAsync<(int MaxPages, int MaxDepth)>(new CommandDefinition("""
+            SELECT max_pages, max_depth FROM crawl_jobs
+            WHERE id = @JobId AND status = @Running FOR NO KEY UPDATE
+            """, new { outcome.JobId, Running = (short)JobStatus.Running }, tx, cancellationToken: ct));
+
+        if (job.MaxPages == 0 || !await TryFinalizePageAsync(connection, tx, outcome, ct))
         {
             await tx.RollbackAsync(ct);
             return PageCompletion.AlreadyProcessed;
@@ -51,20 +58,27 @@ public sealed class PostgresCrawlStore(NpgsqlDataSource dataSource) : ICrawlStor
             await InsertEdgesAsync(connection, tx, outcome, links, ct);
         }
 
-        var claimed = childCandidates.Count == 0
-            ? Array.Empty<ClaimedPage>()
-            : await ClaimChildrenAsync(connection, tx, outcome, childCandidates, childDepth, ct);
+        if (childCandidates.Count > 0)
+        {
+            await ClaimChildrenAsync(connection, tx, outcome, childCandidates, childDepth, job.MaxPages, ct);
+        }
+
+        // Siblings finish in any order. Only the last one releases the entire next
+        // depth, even if that sibling itself had no links or failed to load.
+        var batch = childDepth <= job.MaxDepth
+            ? await ReleaseNextDepthAsync(connection, tx, outcome, childDepth, ct)
+            : Array.Empty<ClaimedPage>();
 
         await tx.CommitAsync(ct);
-        return new PageCompletion(true, claimed);
+        return new PageCompletion(true, batch);
     }
 
-    public async Task<IReadOnlyList<ClaimedPage>> GetQueuedChildrenAsync(long parentPageId, CancellationToken ct)
+    public async Task<IReadOnlyList<ClaimedPage>> GetPendingBatchAsync(long releasingPageId, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         var rows = await connection.QueryAsync<ClaimedPageRow>(new CommandDefinition(
-            "SELECT id, url, depth FROM crawl_pages WHERE parent_page_id = @parentPageId AND status = @Queued ORDER BY id",
-            new { parentPageId, Queued }, cancellationToken: ct));
+            "SELECT id, url, depth FROM crawl_pages WHERE released_by = @releasingPageId AND status = @Queued ORDER BY id",
+            new { releasingPageId, Queued }, cancellationToken: ct));
         return rows.Select(r => r.ToModel()).ToList();
     }
 
@@ -84,13 +98,19 @@ public sealed class PostgresCrawlStore(NpgsqlDataSource dataSource) : ICrawlStor
 
     public Task FailJobAsync(Guid jobId, string reason, CancellationToken ct) => JobCommands.FailJobAsync(dataSource, jobId, reason, ct);
 
-    public async Task<bool> FailQueuedPageAsync(long pageId, string error, CancellationToken ct)
+    private static async Task<IReadOnlyList<ClaimedPage>> ReleaseNextDepthAsync(
+        NpgsqlConnection connection, NpgsqlTransaction tx, PageOutcome outcome, int childDepth, CancellationToken ct)
     {
-        await using var connection = await dataSource.OpenConnectionAsync(ct);
-        var updated = await connection.ExecuteAsync(new CommandDefinition(
-            "UPDATE crawl_pages SET status = @Failed, error = @error, crawled_at = now() WHERE id = @pageId AND status = @Queued",
-            new { pageId, error = Truncate(error, 1000), Failed = (short)PageStatus.Failed, Queued }, cancellationToken: ct));
-        return updated == 1;
+        var rows = await connection.QueryAsync<ClaimedPageRow>(new CommandDefinition("""
+            UPDATE crawl_pages SET released_by = @PageId
+            WHERE job_id = @JobId AND depth = @childDepth AND status = @Queued AND released_by IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM crawl_pages pending
+                  WHERE pending.job_id = @JobId AND pending.depth < @childDepth AND pending.status = @Queued
+              )
+            RETURNING id, url, depth
+            """, new { outcome.JobId, outcome.PageId, childDepth, Queued }, tx, cancellationToken: ct));
+        return rows.Select(r => r.ToModel()).ToList();
     }
 
     private static async Task<bool> TryFinalizePageAsync(NpgsqlConnection connection, NpgsqlTransaction tx, PageOutcome outcome, CancellationToken ct)
@@ -132,12 +152,10 @@ public sealed class PostgresCrawlStore(NpgsqlDataSource dataSource) : ICrawlStor
                 Internal = links.Links.Select(l => l.IsInternal).ToArray()
             }, tx, cancellationToken: ct));
 
-    private static async Task<IReadOnlyList<ClaimedPage>> ClaimChildrenAsync(
-        NpgsqlConnection connection, NpgsqlTransaction tx, PageOutcome outcome, IReadOnlyList<string> candidates, int childDepth, CancellationToken ct)
+    private static async Task ClaimChildrenAsync(
+        NpgsqlConnection connection, NpgsqlTransaction tx, PageOutcome outcome, IReadOnlyList<string> candidates,
+        int childDepth, int maxPages, CancellationToken ct)
     {
-        // Lock the job row: serialises claims for one job so the max-pages limit can't be overshot by concurrent workers.
-        var maxPages = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-            "SELECT max_pages FROM crawl_jobs WHERE id = @JobId FOR UPDATE", new { outcome.JobId }, tx, cancellationToken: ct));
         var existing = await connection.ExecuteScalarAsync<long>(new CommandDefinition(
             "SELECT count(*) FROM crawl_pages WHERE job_id = @JobId", new { outcome.JobId }, tx, cancellationToken: ct));
 
@@ -159,19 +177,16 @@ public sealed class PostgresCrawlStore(NpgsqlDataSource dataSource) : ICrawlStor
 
         if (toClaim.Length == 0)
         {
-            return Array.Empty<ClaimedPage>();
+            return;
         }
 
-        var rows = await connection.QueryAsync<ClaimedPageRow>(new CommandDefinition("""
+        await connection.ExecuteAsync(new CommandDefinition("""
             INSERT INTO crawl_pages (job_id, url, depth, parent_page_id, status, discovered_at)
             SELECT @JobId, u.url, @Depth, @ParentId, @Queued, now()
             FROM unnest(@Urls) AS u(url)
             ON CONFLICT (job_id, url) DO NOTHING
-            RETURNING id, url, depth
             """,
             new { outcome.JobId, Depth = childDepth, ParentId = outcome.PageId, Queued, Urls = toClaim }, tx, cancellationToken: ct));
-
-        return rows.Select(r => r.ToModel()).ToList();
     }
 
     private static string? Truncate(string? value, int max) =>

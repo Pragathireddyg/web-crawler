@@ -9,12 +9,23 @@ public sealed class FixtureSiteHandler : HttpMessageHandler
 {
     private readonly string _root = Path.Combine(AppContext.BaseDirectory, "Fixtures", "site");
 
+    public Dictionary<string, string> Pages { get; } = new();
+
     public ConcurrentDictionary<string, int> Requests { get; } = new();
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var path = request.RequestUri!.AbsolutePath;
         Requests.AddOrUpdate(path, 1, (_, n) => n + 1);
+
+        if (Pages.TryGetValue(path, out var html))
+        {
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new StringContent(html, System.Text.Encoding.UTF8, "text/html")
+            };
+        }
 
         var relative = path.EndsWith('/') ? path + "index.html" : path;
         var file = Path.GetFullPath(Path.Combine(_root, relative.TrimStart('/')));

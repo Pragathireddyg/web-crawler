@@ -45,7 +45,10 @@ CREATE TABLE IF NOT EXISTS crawl_pages (
 
 -- Progress counts and the "is anything still queued?" completion check.
 CREATE INDEX IF NOT EXISTS ix_crawl_pages_job_status ON crawl_pages (job_id, status);
--- Tree building and re-publishing queued children.
+-- The page that released a depth can differ from the parent that discovered the URL.
+ALTER TABLE crawl_pages ADD COLUMN IF NOT EXISTS released_by bigint NULL REFERENCES crawl_pages(id);
+CREATE INDEX IF NOT EXISTS ix_crawl_pages_released_by ON crawl_pages (released_by);
+-- Tree building.
 CREATE INDEX IF NOT EXISTS ix_crawl_pages_parent ON crawl_pages (parent_page_id);
 
 -- Every outgoing link of every crawled page (parent -> child), including external and not-followed links.

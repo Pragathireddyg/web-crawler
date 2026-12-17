@@ -28,27 +28,21 @@ public interface ICrawlStore
 
     /// <summary>
     /// Atomically: moves the page from Queued to its final status, stores its outgoing edges and claims
-    /// child pages (bounded by the job's max-pages limit). Returns the newly claimed children, or an
-    /// empty list when another delivery of the same task already completed the page.
+    /// child pages (bounded by the job's max-pages limit). The last sibling to finish receives the next
+    /// level to publish. The database retains the batch identity for crash recovery.
     /// </summary>
     Task<PageCompletion> CompletePageAsync(PageOutcome outcome, IReadOnlyList<string> childCandidates, int childDepth, CancellationToken ct);
 
-    /// <summary>Children of a page that are still Queued (used to re-publish after a crash between commit and publish).</summary>
-    Task<IReadOnlyList<ClaimedPage>> GetQueuedChildrenAsync(long parentPageId, CancellationToken ct);
+    /// <summary>Unfinished tasks released by this page, for recovery after a crash before publishing.</summary>
+    Task<IReadOnlyList<ClaimedPage>> GetPendingBatchAsync(long releasingPageId, CancellationToken ct);
 
     /// <summary>Running -> Completed when no page of the job is still Queued.</summary>
     Task<bool> TryCompleteJobAsync(Guid jobId, CancellationToken ct);
 
     Task FailJobAsync(Guid jobId, string reason, CancellationToken ct);
-
-    /// <summary>
-    /// Queued -> Failed for a page whose task was dead-lettered, so the job can still finish.
-    /// Returns false when the page was already processed (or no longer exists).
-    /// </summary>
-    Task<bool> FailQueuedPageAsync(long pageId, string error, CancellationToken ct);
 }
 
-public sealed record PageCompletion(bool Applied, IReadOnlyList<ClaimedPage> ClaimedChildren)
+public sealed record PageCompletion(bool Applied, IReadOnlyList<ClaimedPage> ReadyToPublish)
 {
     public static readonly PageCompletion AlreadyProcessed = new(false, Array.Empty<ClaimedPage>());
 }

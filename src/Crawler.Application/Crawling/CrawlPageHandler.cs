@@ -38,7 +38,10 @@ public sealed class CrawlPageHandler(
             return;
         }
 
-        await store.MarkJobRunningAsync(item.JobId, ct);
+        if (item.JobStatus == JobStatus.Pending)
+        {
+            await store.MarkJobRunningAsync(item.JobId, ct);
+        }
 
         var outcome = await CrawlAsync(item, ct);
         var childCandidates = SelectChildCandidates(item, outcome);
@@ -51,10 +54,10 @@ public sealed class CrawlPageHandler(
         }
 
         logger.LogInformation(
-            "Crawled {Url} at depth {Depth}: {PageStatus}, {LinkCount} links, ratio {Ratio}, {ChildCount} new pages queued",
-            item.Url, item.Depth, outcome.Status, outcome.Links?.Links.Count ?? 0, outcome.Links?.DomainLinkRatio, completion.ClaimedChildren.Count);
+            "Crawled {Url} at depth {Depth}: {PageStatus}, {LinkCount} links, ratio {Ratio}, {ChildCount} pages ready at next depth",
+            item.Url, item.Depth, outcome.Status, outcome.Links?.Links.Count ?? 0, outcome.Links?.DomainLinkRatio, completion.ReadyToPublish.Count);
 
-        await PublishChildrenAsync(item, completion.ClaimedChildren, message.CorrelationId, ct);
+        await PublishBatchAsync(item, completion.ReadyToPublish, message.CorrelationId, ct);
 
         if (item.Depth == 0 && outcome.Status == PageStatus.Failed)
         {
@@ -81,11 +84,28 @@ public sealed class CrawlPageHandler(
             return;
         }
 
-        if (!await store.FailQueuedPageAsync(item.PageId, $"Task dead-lettered: {reason}", ct))
+        if (item.PageStatus != PageStatus.Queued)
         {
-            return; // already processed by another delivery
+            // The page commit succeeded but the broker may have failed during batch publication.
+            var pending = await store.GetPendingBatchAsync(item.PageId, ct);
+            await PublishBatchAsync(item, pending, message.CorrelationId, ct);
+            return;
         }
 
+        if (item.JobStatus == JobStatus.Pending)
+        {
+            await store.MarkJobRunningAsync(item.JobId, ct);
+        }
+
+        var failure = new PageOutcome(item.PageId, item.JobId, PageStatus.Failed, null, null, null,
+            $"Task dead-lettered: {reason}", null);
+        var completion = await store.CompletePageAsync(failure, [], item.Depth + 1, ct);
+        if (!completion.Applied)
+        {
+            return;
+        }
+
+        await PublishBatchAsync(item, completion.ReadyToPublish, message.CorrelationId, ct);
         logger.LogWarning("Page {Url} marked Failed after its task was dead-lettered", item.Url);
 
         if (item.Depth == 0)
@@ -128,20 +148,26 @@ public sealed class CrawlPageHandler(
 
     /// <summary>
     /// The page was already processed: this is a redelivery. If the previous attempt crashed after committing
-    /// but before publishing, its children are still Queued with no message in flight, so publish them again.
+    /// but before publishing, recover its entire next-depth batch, including URLs discovered by other parents.
     /// Publishing duplicates is harmless because the children themselves are idempotent.
     /// </summary>
     private async Task RecoverDuplicateDeliveryAsync(PageWorkItem item, string correlationId, CancellationToken ct)
     {
-        var queuedChildren = await store.GetQueuedChildrenAsync(item.PageId, ct);
-        logger.LogInformation("Duplicate delivery for already processed page {Url}; re-publishing {Count} queued children",
-            item.Url, queuedChildren.Count);
+        if (item.Depth == 0 && item.PageStatus == PageStatus.Failed)
+        {
+            await store.FailJobAsync(item.JobId, "Start URL could not be fetched.", ct);
+            return;
+        }
 
-        await PublishChildrenAsync(item, queuedChildren, correlationId, ct);
+        var pending = await store.GetPendingBatchAsync(item.PageId, ct);
+        logger.LogInformation("Duplicate delivery for already processed page {Url}; re-publishing {Count} pending pages",
+            item.Url, pending.Count);
+
+        await PublishBatchAsync(item, pending, correlationId, ct);
         await store.TryCompleteJobAsync(item.JobId, ct);
     }
 
-    private Task PublishChildrenAsync(PageWorkItem item, IReadOnlyList<ClaimedPage> children, string correlationId, CancellationToken ct)
+    private Task PublishBatchAsync(PageWorkItem item, IReadOnlyList<ClaimedPage> children, string correlationId, CancellationToken ct)
     {
         if (children.Count == 0)
         {

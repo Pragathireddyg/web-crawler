@@ -109,8 +109,9 @@ public class CrawlPageHandlerTests
 
         await CreateHandler().HandleDeadLetteredAsync(Message(2, 1), "boom", default);
 
-        Assert.Equal(2, _store.FailedPageId);
-        Assert.Contains("boom", _store.FailedPageError);
+        Assert.Equal(2, _store.Completed!.PageId);
+        Assert.Equal(PageStatus.Failed, _store.Completed.Status);
+        Assert.Contains("boom", _store.Completed.Error);
         Assert.True(_store.CompletionChecked);
         Assert.Null(_store.FailureReason);
     }
@@ -122,7 +123,7 @@ public class CrawlPageHandlerTests
 
         await CreateHandler().HandleDeadLetteredAsync(Message(), "boom", default);
 
-        Assert.Equal(1, _store.FailedPageId);
+        Assert.Equal(1, _store.Completed!.PageId);
         Assert.Contains("boom", _store.FailureReason);
     }
 
@@ -130,7 +131,18 @@ public class CrawlPageHandlerTests
     public async Task Dead_letter_of_already_processed_page_changes_nothing()
     {
         _store.Item = new PageWorkItem(2, JobId, "https://example.com/x", 1, PageStatus.Completed, JobStatus.Running, "example.com", 2);
-        _store.FailQueuedPageResult = false;
+        await CreateHandler().HandleDeadLetteredAsync(Message(2, 1), "boom", default);
+
+        Assert.Null(_store.Completed);
+        Assert.False(_store.CompletionChecked);
+        Assert.Empty(_publisher.Published);
+    }
+
+    [Fact]
+    public async Task Dead_letter_does_not_overwrite_a_concurrent_success()
+    {
+        _store.Item = new PageWorkItem(2, JobId, "https://example.com/x", 1, PageStatus.Queued, JobStatus.Running, "example.com", 2);
+        _store.ConcurrentCompletion = true;
 
         await CreateHandler().HandleDeadLetteredAsync(Message(2, 1), "boom", default);
 
@@ -140,9 +152,7 @@ public class CrawlPageHandlerTests
 
     private sealed class FakeStore : ICrawlStore
     {
-        public long? FailedPageId;
-        public string? FailedPageError;
-        public bool FailQueuedPageResult = true;
+        public bool ConcurrentCompletion;
         public PageWorkItem? Item;
         public bool MarkedRunning;
         public PageOutcome? Completed;
@@ -161,13 +171,17 @@ public class CrawlPageHandlerTests
 
         public Task<PageCompletion> CompletePageAsync(PageOutcome outcome, IReadOnlyList<string> childCandidates, int childDepth, CancellationToken ct)
         {
+            if (ConcurrentCompletion)
+            {
+                return Task.FromResult(PageCompletion.AlreadyProcessed);
+            }
             Completed = outcome;
             Candidates = childCandidates;
             var claimed = childCandidates.Select((u, i) => new ClaimedPage(100 + i, u, childDepth)).ToList();
             return Task.FromResult(new PageCompletion(true, claimed));
         }
 
-        public Task<IReadOnlyList<ClaimedPage>> GetQueuedChildrenAsync(long parentPageId, CancellationToken ct) => Task.FromResult(QueuedChildren);
+        public Task<IReadOnlyList<ClaimedPage>> GetPendingBatchAsync(long releasingPageId, CancellationToken ct) => Task.FromResult(QueuedChildren);
 
         public Task<bool> TryCompleteJobAsync(Guid jobId, CancellationToken ct)
         {
@@ -179,17 +193,6 @@ public class CrawlPageHandlerTests
         {
             FailureReason = reason;
             return Task.CompletedTask;
-        }
-
-        public Task<bool> FailQueuedPageAsync(long pageId, string error, CancellationToken ct)
-        {
-            if (FailQueuedPageResult)
-            {
-                FailedPageId = pageId;
-                FailedPageError = error;
-            }
-
-            return Task.FromResult(FailQueuedPageResult);
         }
     }
 

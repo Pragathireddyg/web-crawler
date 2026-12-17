@@ -73,7 +73,7 @@ export function JobDetails() {
     { key: 'discovered', label: 'Discovered', value: progress.discovered },
     { key: 'ok', label: 'OK', value: progress.completed },
     { key: 'failed', label: 'Failed', value: progress.failed },
-    { key: 'skipped', label: 'Non-HTML', value: progress.skipped },
+    { key: 'skipped', label: 'Skipped', value: progress.skipped },
     { key: 'queued', label: 'Queued', value: progress.queued },
   ]
 

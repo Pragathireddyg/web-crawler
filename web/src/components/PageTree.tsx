@@ -52,10 +52,12 @@ function TreeNode({ node, jobId, defaultOpen = false }: { node: PageTreeNode; jo
             {node.internalLinks}/{node.outgoingLinks} links
           </span>
           <StatusBadge status={node.status} />
-          {node.outgoingLinks > 0 && (
+          {node.outgoingLinks > 0 ? (
             <button className="link-button" onClick={toggleLinks} disabled={loadingLinks}>
               {loadingLinks ? 'loading…' : links ? 'hide links' : 'show links'}
             </button>
+          ) : (
+            <span className="link-slot" aria-hidden="true" />
           )}
         </div>
         {node.error && <span className="error-text">{node.error}</span>}

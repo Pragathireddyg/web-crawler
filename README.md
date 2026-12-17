@@ -359,7 +359,8 @@ a manual operation today (RabbitMQ shovel / management UI "move messages" back t
 * A page's outgoing links are counted once per unique normalised URL (a nav link repeated in the footer counts once). Self-links count.
 * Only same-domain links are crawled; external pages are never fetched.
 * The tree shows each page once, under the page that discovered it first; the full link graph is in `crawl_edges` (and the "show links" button).
-* Redirects must stay on the same host. HTTPS to HTTP downgrades are blocked. Relative links use the final URL.
+* Redirects must stay on the same host. If an HTTPS page redirects to a same-host HTTP path on the default port,
+  the worker tries that path over HTTPS only. It rejects loops and never falls back to plaintext. Relative links use the final URL.
 * A job whose start URL can't be fetched is **Failed**; failures of other pages are recorded per page and the job still **Completes**.
 
 ## Known limitations
@@ -412,5 +413,5 @@ DLQ re-drive tooling, frontend tests. Each is valuable but was lower priority th
   claims and publishes child tasks; detects job completion.
 * **PostgreSQL** schema with natural unique keys and targeted indexes; **RabbitMQ** topology declared by the services on start-up.
 * **React UI**: Start Crawl (with "Use sample site") → Job Details (status, timestamps, live progress bar, cancel, collapsible tree with ratios and per-page link lists) → History (paginated, click-through), with loading and error states.
-* **Quality:** 121 unit tests + 14 integration tests (fixtures, bundled sample site, outbox relay – all on real Postgres), JSON structured logs, health checks, Dockerfiles,
+* **Quality:** 123 unit tests + 14 integration tests (fixtures, bundled sample site, outbox relay – all on real Postgres), JSON structured logs, health checks, Dockerfiles,
   docker-compose, GitHub Actions CI.

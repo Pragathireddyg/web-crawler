@@ -31,6 +31,7 @@ public sealed class HttpPageFetcher(HttpClient http, IOptions<FetcherOptions> op
         try
         {
             var current = url;
+            var visited = new HashSet<string>(StringComparer.Ordinal) { url.AbsoluteUri };
             for (var hop = 0; ; hop++)
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, current);
@@ -46,10 +47,25 @@ public sealed class HttpPageFetcher(HttpClient http, IOptions<FetcherOptions> op
                     }
 
                     if (!UrlNormalizer.TryNormalize(response.Headers.Location?.OriginalString, current, out var next)
-                        || !DomainMatcher.IsSameDomain(next, url.IdnHost)
-                        || (current.Scheme == Uri.UriSchemeHttps && next.Scheme != Uri.UriSchemeHttps))
+                        || !DomainMatcher.IsSameDomain(next, url.IdnHost))
                     {
-                        return FetchResult.Failure("Invalid, insecure or off-host redirect", status);
+                        return FetchResult.Failure("Invalid or off-host redirect", status);
+                    }
+
+                    // A reverse proxy can emit an absolute HTTP Location for a canonical path.
+                    // Keep the connection on HTTPS and never fall back to plaintext.
+                    if (current.Scheme == Uri.UriSchemeHttps && next.Scheme == Uri.UriSchemeHttp)
+                    {
+                        if (!next.IsDefaultPort || !current.IsDefaultPort)
+                        {
+                            return FetchResult.Failure("Insecure redirect to a different port", status);
+                        }
+                        next = new UriBuilder(next) { Scheme = Uri.UriSchemeHttps, Port = -1 }.Uri;
+                    }
+
+                    if (!visited.Add(next.AbsoluteUri))
+                    {
+                        return FetchResult.Failure("Circular redirect", status);
                     }
 
                     current = next;

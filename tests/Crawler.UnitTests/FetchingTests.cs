@@ -122,7 +122,8 @@ public class HttpPageFetcherTests
     [InlineData("https://www.example.com/")]
     [InlineData("https://other.test/")]
     [InlineData("http://example.com/")]
-    public async Task Rejects_redirects_that_leave_the_host_or_downgrade_https(string target)
+    [InlineData("http://example.com:8080/path")]
+    public async Task Rejects_off_host_circular_and_nonstandard_downgrade_redirects(string target)
     {
         var response = new HttpResponseMessage(HttpStatusCode.Redirect);
         response.Headers.Location = new Uri(target);
@@ -131,27 +132,30 @@ public class HttpPageFetcherTests
         Assert.Contains("redirect", result.Error);
     }
 
-    [Fact]
-    public async Task Follows_a_relative_redirect_on_the_starting_host()
+    [Theory]
+    [InlineData("final")]
+    [InlineData("http://example.com/path/final")]
+    public async Task Follows_same_host_redirects_without_sending_plaintext(string location)
     {
-        using var http = new HttpClient(new RedirectHandler());
+        using var http = new HttpClient(new RedirectHandler(location));
         var fetcher = new HttpPageFetcher(http, Options.Create(new FetcherOptions()), NullLogger<HttpPageFetcher>.Instance);
         var result = await fetcher.FetchAsync(new Uri("https://example.com/path/"), default);
         Assert.True(result.Success);
         Assert.Equal("https://example.com/path/final", result.FinalUri!.AbsoluteUri);
     }
 
-    private sealed class RedirectHandler : HttpMessageHandler
+    private sealed class RedirectHandler(string location) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            if (request.RequestUri!.AbsolutePath == "/path/final")
+            Assert.Equal("https", request.RequestUri!.Scheme);
+            if (request.RequestUri.AbsolutePath == "/path/final")
             {
                 return Task.FromResult(Html("<title>Final</title>"));
             }
 
             var response = new HttpResponseMessage(HttpStatusCode.MovedPermanently);
-            response.Headers.Location = new Uri("final", UriKind.Relative);
+            response.Headers.Location = new Uri(location, UriKind.RelativeOrAbsolute);
             return Task.FromResult(response);
         }
     }
